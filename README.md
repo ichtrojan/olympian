@@ -1,5 +1,9 @@
 # Olympian
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/ichtrojan/olympian.svg)](https://pkg.go.dev/github.com/ichtrojan/olympian)
+[![Tests](https://github.com/ichtrojan/olympian/actions/workflows/test.yml/badge.svg)](https://github.com/ichtrojan/olympian/actions/workflows/test.yml)
+[![codecov](https://codecov.io/gh/ichtrojan/olympian/branch/main/graph/badge.svg)](https://app.codecov.io/gh/ichtrojan/olympian)
+
 A powerful, Laravel-inspired database migration system for Go. Olympian provides an elegant fluent API for managing database schema changes across PostgreSQL, MySQL, and SQLite.
 
 ## Features

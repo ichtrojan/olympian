@@ -1,7 +1,9 @@
 package olympian
 
 import (
+	"database/sql"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,9 +16,9 @@ func TestToSnakeCase(t *testing.T) {
 		{"Name", "name"},
 		{"UserAge", "user_age"},
 		{"FirstName", "first_name"},
-		{"ID", "i_d"},
-		{"UserID", "user_i_d"},
-		{"HTTPServer", "h_t_t_p_server"},
+		{"ID", "id"},
+		{"UserID", "user_id"},
+		{"HTTPServer", "http_server"},
 		{"name", "name"},
 		{"CreatedAt", "created_at"},
 	}
@@ -244,5 +246,65 @@ func TestSeedRecordWithSlice(t *testing.T) {
 		if len(values) != 2 {
 			t.Errorf("Expected 2 values for record %d, got %d", i, len(values))
 		}
+	}
+}
+
+func TestSeederRunnerAndSeed(t *testing.T) {
+	db := setupTestDB(t)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	SetDB(db, SQLite())
+	if err := Table("players").Create(func() {
+		Integer("id")
+		String("display_name")
+		Timestamp("joined_at").Nullable()
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type Player struct {
+		ID          int
+		DisplayName string
+		JoinedAt    *time.Time
+		internal    string //nolint:unused // unexported fields are skipped
+	}
+	joined := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	seeders := []Seeder{
+		{Name: "structs", Run: func() error {
+			return Seed("players", Player{ID: 1, DisplayName: "Ada"}, &Player{ID: 2, DisplayName: "Lin", JoinedAt: &joined})
+		}},
+		{Name: "maps", Run: func() error {
+			return Seed("players", []map[string]interface{}{{"id": 3, "display_name": "Bo"}})
+		}},
+	}
+
+	if err := NewSeederRunner(db, SQLite()).RunSpecific(seeders, "structs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewSeederRunner(db, SQLite()).RunSpecific(seeders, "missing"); err == nil {
+		t.Error("RunSpecific with unknown names should error")
+	}
+	if err := NewSeederRunner(db, SQLite()).Run(seeders[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewSeederRunner(db, SQLite()).Run(nil); err != nil {
+		t.Errorf("running no seeders should succeed, got %v", err)
+	}
+
+	var n int
+	var at sql.NullString
+	if err := db.QueryRow("SELECT COUNT(*) FROM players").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT joined_at FROM players WHERE id = 2").Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 || at.String != "2026-01-02 03:04:05" {
+		t.Errorf("seeded %d rows, joined_at=%q", n, at.String)
+	}
+
+	failing := []Seeder{{Name: "bad", Run: func() error { return Seed("no_such_table", map[string]int{"a": 1}) }}}
+	if err := NewSeederRunner(db, SQLite()).Run(failing); err == nil || !strings.Contains(err.Error(), "bad") {
+		t.Errorf("expected error naming the seeder, got %v", err)
 	}
 }

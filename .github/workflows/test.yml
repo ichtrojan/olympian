@@ -14,6 +14,28 @@ jobs:
       matrix:
         go-version: ['1.21', '1.22', '1.23']
 
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: olympian_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: olympian_test
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd "mysqladmin ping -proot" --health-interval 5s --health-timeout 5s --health-retries 20
+
+    env:
+      OLYMPIAN_TEST_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/olympian_test?sslmode=disable
+      OLYMPIAN_TEST_MYSQL_DSN: root:root@tcp(127.0.0.1:3306)/olympian_test
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
@@ -30,12 +52,11 @@ jobs:
       run: go test -v -race -coverprofile=coverage.out ./...
 
     - name: Upload coverage
-      uses: codecov/codecov-action@v4
-      if: matrix.go-version == '1.21'
+      uses: codecov/codecov-action@v5
+      if: matrix.go-version == '1.23'
       with:
-        file: ./coverage.out
-        flags: unittests
-        name: codecov-umbrella
+        files: ./coverage.out
+        token: ${{ secrets.CODECOV_TOKEN }}
 
   lint:
     name: Lint

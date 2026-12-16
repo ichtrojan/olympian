@@ -1,0 +1,4 @@
+# The CLI in cmd/ is a thin wrapper over the library; coverage tracks the library.
+ignore:
+  - "cmd/**"
+  - "examples/**"

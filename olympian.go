@@ -1,3 +1,23 @@
+// Package olympian is a database migration library with a fluent schema
+// builder for PostgreSQL, MySQL and SQLite, built on database/sql.
+//
+// Migrations are registered with RegisterMigration and run with a Migrator:
+//
+//	olympian.RegisterMigration(olympian.Migration{
+//		Name: "1700000000_create_users",
+//		Up: func() error {
+//			return olympian.Table("users").Create(func() {
+//				olympian.Uuid("id").Primary()
+//				olympian.String("email").Unique()
+//				olympian.TimestampTz("created_at").UseCurrent()
+//			})
+//		},
+//		Down: func() error { return olympian.Table("users").Drop() },
+//	})
+//
+//	m := olympian.NewMigrator(db, olympian.Postgres())
+//	if err := m.Init(); err != nil { ... }
+//	if err := m.Migrate(olympian.GetMigrations()); err != nil { ... }
 package olympian
 
 import (
@@ -50,6 +70,7 @@ func Exec(query string, args ...any) (sql.Result, error) {
 	return ex.Exec(query, args...)
 }
 
+// SetDB sets the database and dialect the schema helpers use.
 func SetDB(db *sql.DB, dialect Dialect) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -69,6 +90,7 @@ func GetDB() (*sql.DB, Dialect) {
 	return globalDB, globalDialect
 }
 
+// Migration is a named schema change with Up and Down functions.
 type Migration struct {
 	Name string
 	Up   func() error
@@ -78,6 +100,7 @@ type Migration struct {
 	NoTransaction bool
 }
 
+// TableBuilder collects a table definition for Create or Modify. Get one from Table.
 type TableBuilder struct {
 	tableName         string
 	columns           []*Column
@@ -90,6 +113,7 @@ type TableBuilder struct {
 	primaryKey        *PrimaryKeyConstraint
 }
 
+// Column is a column definition. Build one with the column helpers such as String or Integer.
 type Column struct {
 	name          string
 	dataType      string
@@ -133,6 +157,7 @@ type PrimaryKeyConstraint struct {
 	name    string
 }
 
+// ForeignKey is a foreign key constraint declared with Foreign.
 type ForeignKey struct {
 	columns    []string
 	refTable   string
@@ -141,11 +166,13 @@ type ForeignKey struct {
 	onUpdate   string
 }
 
+// UniqueConstraint is a multi-column unique constraint declared with Unique.
 type UniqueConstraint struct {
 	columns []string
 	name    string
 }
 
+// Table starts a definition for the named table.
 func Table(name string) *TableBuilder {
 	db, dialect := getExec()
 	return &TableBuilder{
@@ -159,6 +186,7 @@ func Table(name string) *TableBuilder {
 	}
 }
 
+// Create creates the table from the columns and constraints declared in fn.
 func (tb *TableBuilder) Create(fn func()) error {
 	tb.operation = "create"
 	currentBuilder = tb
@@ -176,6 +204,7 @@ func (tb *TableBuilder) Create(fn func()) error {
 	return executeIndexStatements(tb)
 }
 
+// Modify alters an existing table: columns declared in fn are added, or changed when marked with Change.
 func (tb *TableBuilder) Modify(fn func()) error {
 	tb.operation = "modify"
 	currentBuilder = tb
@@ -288,6 +317,7 @@ func (tb *TableBuilder) PreviewModify(fn func()) []string {
 	return sqls
 }
 
+// Drop drops the table if it exists.
 func (tb *TableBuilder) Drop() error {
 	// For MySQL, disable foreign key checks temporarily
 	if _, isMySQL := tb.dialect.(*MySQLDialect); isMySQL {
@@ -304,6 +334,7 @@ func (tb *TableBuilder) Drop() error {
 	return err
 }
 
+// DropColumn drops a column, first dropping any foreign keys on it.
 func (tb *TableBuilder) DropColumn(columnName string) error {
 	if err := dropColumnForeignKeys(tb.tableName, columnName); err != nil {
 		return err
@@ -325,10 +356,12 @@ func (tb *TableBuilder) DropColumns(columnNames ...string) error {
 
 var currentBuilder *TableBuilder
 
+// ColumnBuilder configures a column. Its methods return the builder for chaining.
 type ColumnBuilder struct {
 	column *Column
 }
 
+// Uuid adds a UUID column (CHAR(36) on MySQL, TEXT on SQLite).
 func Uuid(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -341,6 +374,7 @@ func Uuid(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Ulid adds a ULID column, stored as CHAR(26).
 func Ulid(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -353,6 +387,7 @@ func Ulid(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// String adds a VARCHAR column, 255 characters unless Length is set.
 func String(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -365,6 +400,7 @@ func String(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Text adds a TEXT column.
 func Text(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -377,6 +413,7 @@ func Text(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// TinyInteger adds a TINYINT column (SMALLINT on PostgreSQL).
 func TinyInteger(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -389,6 +426,7 @@ func TinyInteger(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Integer adds an INTEGER column.
 func Integer(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -401,6 +439,7 @@ func Integer(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// BigInteger adds a BIGINT column.
 func BigInteger(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -413,6 +452,7 @@ func BigInteger(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Boolean adds a BOOLEAN column (TINYINT(1) on MySQL).
 func Boolean(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -425,6 +465,7 @@ func Boolean(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Decimal adds a DECIMAL(precision, scale) column.
 func Decimal(name string, precision, scale int) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -437,6 +478,7 @@ func Decimal(name string, precision, scale int) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Timestamp adds a TIMESTAMP column without a time zone. See TimestampTz.
 func Timestamp(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -459,6 +501,7 @@ func TimestampTz(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Date adds a DATE column.
 func Date(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -471,6 +514,7 @@ func Date(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Json adds a JSON column (JSONB on PostgreSQL).
 func Json(name string) *ColumnBuilder {
 	col := &Column{
 		name:     name,
@@ -483,6 +527,7 @@ func Json(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Enum adds a column restricted to values: ENUM on MySQL, a CHECK constraint elsewhere.
 func Enum(name string, values ...string) *ColumnBuilder {
 	col := &Column{
 		name:       name,
@@ -496,6 +541,7 @@ func Enum(name string, values ...string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// SmallInteger adds a SMALLINT column.
 func SmallInteger(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "smallint", nullable: false}
 	if currentBuilder != nil {
@@ -504,6 +550,7 @@ func SmallInteger(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// MediumInteger adds a MEDIUMINT column (INTEGER on PostgreSQL).
 func MediumInteger(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "mediumint", nullable: false}
 	if currentBuilder != nil {
@@ -512,6 +559,7 @@ func MediumInteger(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// UnsignedInteger adds an unsigned INTEGER column (unsigned on MySQL only).
 func UnsignedInteger(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "integer", nullable: false, unsigned: true}
 	if currentBuilder != nil {
@@ -520,6 +568,7 @@ func UnsignedInteger(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// UnsignedBigInteger adds an unsigned BIGINT column (unsigned on MySQL only).
 func UnsignedBigInteger(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "bigint", nullable: false, unsigned: true}
 	if currentBuilder != nil {
@@ -528,6 +577,7 @@ func UnsignedBigInteger(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// UnsignedSmallInteger adds an unsigned SMALLINT column (unsigned on MySQL only).
 func UnsignedSmallInteger(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "smallint", nullable: false, unsigned: true}
 	if currentBuilder != nil {
@@ -536,6 +586,7 @@ func UnsignedSmallInteger(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// UnsignedTinyInteger adds an unsigned TINYINT column (unsigned on MySQL only).
 func UnsignedTinyInteger(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "tinyint", nullable: false, unsigned: true}
 	if currentBuilder != nil {
@@ -544,6 +595,7 @@ func UnsignedTinyInteger(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Float adds a single-precision floating-point column.
 func Float(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "float", nullable: false}
 	if currentBuilder != nil {
@@ -552,6 +604,7 @@ func Float(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Double adds a double-precision floating-point column.
 func Double(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "double", nullable: false}
 	if currentBuilder != nil {
@@ -560,6 +613,7 @@ func Double(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Char adds a fixed-length CHAR(length) column.
 func Char(name string, length int) *ColumnBuilder {
 	col := &Column{name: name, dataType: "char", nullable: false, length: length}
 	if currentBuilder != nil {
@@ -568,6 +622,7 @@ func Char(name string, length int) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// MediumText adds a MEDIUMTEXT column (TEXT outside MySQL).
 func MediumText(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "mediumtext", nullable: false}
 	if currentBuilder != nil {
@@ -576,6 +631,7 @@ func MediumText(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// LongText adds a LONGTEXT column (TEXT outside MySQL).
 func LongText(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "longtext", nullable: false}
 	if currentBuilder != nil {
@@ -584,6 +640,7 @@ func LongText(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Binary adds a binary column: BYTEA on PostgreSQL, BLOB elsewhere.
 func Binary(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "binary", nullable: false}
 	if currentBuilder != nil {
@@ -592,6 +649,7 @@ func Binary(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Time adds a TIME column.
 func Time(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "time", nullable: false}
 	if currentBuilder != nil {
@@ -600,6 +658,7 @@ func Time(name string) *ColumnBuilder {
 	return &ColumnBuilder{column: col}
 }
 
+// Year adds a YEAR column (INTEGER outside MySQL).
 func Year(name string) *ColumnBuilder {
 	col := &Column{name: name, dataType: "year", nullable: false}
 	if currentBuilder != nil {
@@ -660,6 +719,7 @@ func Unique(columns ...string) *UniqueConstraintBuilder {
 	return &UniqueConstraintBuilder{uc: uc}
 }
 
+// UniqueConstraintBuilder configures a constraint declared with Unique.
 type UniqueConstraintBuilder struct {
 	uc *UniqueConstraint
 }
@@ -670,20 +730,24 @@ func (ucb *UniqueConstraintBuilder) Name(name string) *UniqueConstraintBuilder {
 	return ucb
 }
 
+// Timestamps adds nullable created_at and updated_at TIMESTAMP columns.
 func Timestamps() {
 	Timestamp("created_at").Nullable()
 	Timestamp("updated_at").Nullable()
 }
 
+// TimestampsTz adds nullable, time-zone-aware created_at and updated_at columns.
 func TimestampsTz() {
 	TimestampTz("created_at").Nullable()
 	TimestampTz("updated_at").Nullable()
 }
 
+// SoftDeletes adds a nullable deleted_at TIMESTAMP column.
 func SoftDeletes() {
 	Timestamp("deleted_at").Nullable()
 }
 
+// SoftDeletesTz adds a nullable, time-zone-aware deleted_at column.
 func SoftDeletesTz() {
 	TimestampTz("deleted_at").Nullable()
 }
@@ -715,10 +779,12 @@ func PrimaryKey(columns ...string) *PrimaryKeyBuilder {
 	return &PrimaryKeyBuilder{pk: pk}
 }
 
+// PrimaryKeyBuilder configures a key declared with PrimaryKey.
 type PrimaryKeyBuilder struct {
 	pk *PrimaryKeyConstraint
 }
 
+// Name sets the constraint name, replacing pk_<table>.
 func (pkb *PrimaryKeyBuilder) Name(name string) *PrimaryKeyBuilder {
 	pkb.pk.name = name
 	return pkb
@@ -743,10 +809,12 @@ func CompIndex(columns ...string) *CompositeIndexBuilder {
 	return &CompositeIndexBuilder{ci: ci}
 }
 
+// CompositeIndexBuilder configures an index declared with CompIndex or IndexExpr.
 type CompositeIndexBuilder struct {
 	ci *CompositeIndex
 }
 
+// Name sets the index name, replacing idx_<table>_<columns>.
 func (cib *CompositeIndexBuilder) Name(name string) *CompositeIndexBuilder {
 	cib.ci.name = name
 	return cib
@@ -777,21 +845,25 @@ func (cib *CompositeIndexBuilder) Desc(columns ...string) *CompositeIndexBuilder
 	return cib
 }
 
+// Nullable allows NULL. Columns are NOT NULL by default.
 func (cb *ColumnBuilder) Nullable() *ColumnBuilder {
 	cb.column.nullable = true
 	return cb
 }
 
+// Primary makes the column the primary key. For a key on several columns use PrimaryKey.
 func (cb *ColumnBuilder) Primary() *ColumnBuilder {
 	cb.column.primary = true
 	return cb
 }
 
+// Unique adds a UNIQUE constraint on the column.
 func (cb *ColumnBuilder) Unique() *ColumnBuilder {
 	cb.column.unique = true
 	return cb
 }
 
+// Default sets a literal default value. Strings are quoted; for SQL expressions such as now() use DefaultRaw or UseCurrent.
 func (cb *ColumnBuilder) Default(value interface{}) *ColumnBuilder {
 	val := fmt.Sprintf("%v", value)
 	cb.column.defaultValue = &val
@@ -811,11 +883,13 @@ func (cb *ColumnBuilder) UseCurrent() *ColumnBuilder {
 	return cb.DefaultRaw("CURRENT_TIMESTAMP")
 }
 
+// After places the new column after columnName (MySQL only).
 func (cb *ColumnBuilder) After(columnName string) *ColumnBuilder {
 	cb.column.afterColumn = &columnName
 	return cb
 }
 
+// AutoIncrement makes the column auto-incrementing.
 func (cb *ColumnBuilder) AutoIncrement() *ColumnBuilder {
 	cb.column.autoIncrement = true
 	return cb
@@ -896,16 +970,19 @@ func (cb *ColumnBuilder) References(column string) *ColumnBuilder {
 	return cb
 }
 
+// On sets the table a foreign key references. Use with References.
 func (cb *ColumnBuilder) On(table string) *ColumnBuilder {
 	cb.column.refTable = table
 	return cb
 }
 
+// OnDelete sets the foreign key's ON DELETE action, such as "cascade".
 func (cb *ColumnBuilder) OnDelete(action string) *ColumnBuilder {
 	cb.column.onDelete = action
 	return cb
 }
 
+// OnUpdate sets the foreign key's ON UPDATE action, such as "cascade".
 func (cb *ColumnBuilder) OnUpdate(action string) *ColumnBuilder {
 	cb.column.onUpdate = action
 	return cb
@@ -918,6 +995,7 @@ func (cb *ColumnBuilder) Index() *ColumnBuilder {
 	return cb
 }
 
+// IndexWithName adds an index on the column with the given name.
 func (cb *ColumnBuilder) IndexWithName(name string) *ColumnBuilder {
 	cb.column.hasIndex = true
 	cb.column.indexName = name
@@ -931,6 +1009,7 @@ func (cb *ColumnBuilder) Change() *ColumnBuilder {
 	return cb
 }
 
+// ForeignKeyBuilder configures a constraint declared with Foreign.
 type ForeignKeyBuilder struct {
 	fk *ForeignKey
 }
@@ -955,16 +1034,19 @@ func (fkb *ForeignKeyBuilder) References(columns ...string) *ForeignKeyBuilder {
 	return fkb
 }
 
+// On sets the referenced table.
 func (fkb *ForeignKeyBuilder) On(table string) *ForeignKeyBuilder {
 	fkb.fk.refTable = table
 	return fkb
 }
 
+// OnDelete sets the ON DELETE action, such as "cascade".
 func (fkb *ForeignKeyBuilder) OnDelete(action string) *ForeignKeyBuilder {
 	fkb.fk.onDelete = action
 	return fkb
 }
 
+// OnUpdate sets the ON UPDATE action, such as "cascade".
 func (fkb *ForeignKeyBuilder) OnUpdate(action string) *ForeignKeyBuilder {
 	fkb.fk.onUpdate = action
 	return fkb

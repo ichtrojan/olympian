@@ -6,6 +6,7 @@ import (
 	"strings"
 )
 
+// Dialect generates the SQL for one database engine. Use Postgres(), MySQL() or SQLite().
 type Dialect interface {
 	BuildCreateTable(tb *TableBuilder) string
 	BuildModifyTable(tb *TableBuilder) []string
@@ -16,15 +17,24 @@ type Dialect interface {
 	Placeholder(n int) string
 }
 
+// PostgresDialect generates PostgreSQL SQL.
 type PostgresDialect struct{}
+
+// MySQLDialect generates MySQL SQL.
 type MySQLDialect struct{}
+
+// SQLiteDialect generates SQLite SQL.
 type SQLiteDialect struct{}
 
 // TransactionalDDL reports whether schema changes can be rolled back, so the
 // migrator runs each migration in one transaction. MySQL commits DDL implicitly.
 func (d *PostgresDialect) TransactionalDDL() bool { return true }
-func (d *MySQLDialect) TransactionalDDL() bool    { return false }
-func (d *SQLiteDialect) TransactionalDDL() bool   { return true }
+
+// TransactionalDDL returns false: MySQL commits DDL implicitly.
+func (d *MySQLDialect) TransactionalDDL() bool { return false }
+
+// TransactionalDDL returns true: SQLite can roll back schema changes.
+func (d *SQLiteDialect) TransactionalDDL() bool { return true }
 
 // transactionalDDL checks the optional TransactionalDDL method, so custom
 // Dialects written before v1.6 keep compiling (and run without a transaction).
@@ -306,6 +316,7 @@ func buildAlterAddFKFromFK(tableName string, fk *ForeignKey, dialect Dialect) st
 	return fkSQL
 }
 
+// GetDataType maps a column to its SQL type.
 func (d *PostgresDialect) GetDataType(col *Column) string {
 	switch col.dataType {
 	case "uuid":
@@ -372,6 +383,7 @@ func (d *PostgresDialect) GetDataType(col *Column) string {
 	}
 }
 
+// BuildCreateTable returns the CREATE TABLE statement for tb.
 func (d *PostgresDialect) BuildCreateTable(tb *TableBuilder) string {
 	var parts []string
 	parts = append(parts, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (", escapeTableName(tb.tableName, d)))
@@ -438,6 +450,7 @@ func (d *PostgresDialect) BuildCreateTable(tb *TableBuilder) string {
 	return strings.Join(parts, "\n")
 }
 
+// BuildModifyTable returns the ALTER TABLE statements for tb.
 func (d *PostgresDialect) BuildModifyTable(tb *TableBuilder) []string {
 	var sqls []string
 	escapedTable := escapeTableName(tb.tableName, d)
@@ -513,14 +526,17 @@ func (d *PostgresDialect) BuildModifyTable(tb *TableBuilder) []string {
 	return sqls
 }
 
+// BuildDropTable returns the DROP TABLE statement for tableName.
 func (d *PostgresDialect) BuildDropTable(tableName string) string {
 	return fmt.Sprintf("DROP TABLE IF EXISTS %s CASCADE", escapeTableName(tableName, d))
 }
 
+// BuildDropColumn returns the statement that drops columnName from tableName.
 func (d *PostgresDialect) BuildDropColumn(tableName, columnName string) string {
 	return fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", escapeTableName(tableName, d), escapeColumnName(columnName, d))
 }
 
+// BuildIndexStatements returns the CREATE INDEX statements for tb.
 func (d *PostgresDialect) BuildIndexStatements(tb *TableBuilder) []string {
 	var sqls []string
 	for _, col := range tb.columns {
@@ -541,10 +557,12 @@ func (d *PostgresDialect) BuildIndexStatements(tb *TableBuilder) []string {
 	return sqls
 }
 
+// Placeholder returns the bind parameter for the nth argument.
 func (d *PostgresDialect) Placeholder(n int) string {
 	return fmt.Sprintf("$%d", n)
 }
 
+// GetDataType maps a column to its SQL type.
 func (d *MySQLDialect) GetDataType(col *Column) string {
 	var baseType string
 	switch col.dataType {
@@ -620,6 +638,7 @@ func (d *MySQLDialect) GetDataType(col *Column) string {
 	return baseType
 }
 
+// BuildCreateTable returns the CREATE TABLE statement for tb.
 func (d *MySQLDialect) BuildCreateTable(tb *TableBuilder) string {
 	var parts []string
 	parts = append(parts, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (", escapeTableName(tb.tableName, d)))
@@ -681,6 +700,7 @@ func (d *MySQLDialect) BuildCreateTable(tb *TableBuilder) string {
 	return strings.Join(parts, "\n")
 }
 
+// BuildModifyTable returns the ALTER TABLE statements for tb.
 func (d *MySQLDialect) BuildModifyTable(tb *TableBuilder) []string {
 	var sqls []string
 	escapedTable := escapeTableName(tb.tableName, d)
@@ -733,14 +753,17 @@ func (d *MySQLDialect) BuildModifyTable(tb *TableBuilder) []string {
 	return sqls
 }
 
+// BuildDropTable returns the DROP TABLE statement for tableName.
 func (d *MySQLDialect) BuildDropTable(tableName string) string {
 	return fmt.Sprintf("DROP TABLE IF EXISTS %s", escapeTableName(tableName, d))
 }
 
+// BuildDropColumn returns the statement that drops columnName from tableName.
 func (d *MySQLDialect) BuildDropColumn(tableName, columnName string) string {
 	return fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", escapeTableName(tableName, d), escapeColumnName(columnName, d))
 }
 
+// BuildIndexStatements returns the CREATE INDEX statements for tb.
 func (d *MySQLDialect) BuildIndexStatements(tb *TableBuilder) []string {
 	stmts := d.indexStatements(tb)
 	sqls := make([]string, len(stmts))
@@ -800,10 +823,12 @@ func (d *MySQLDialect) ExecuteIndexStatements(db execer, tb *TableBuilder) error
 	return nil
 }
 
+// Placeholder returns the bind parameter for the nth argument.
 func (d *MySQLDialect) Placeholder(_ int) string {
 	return "?"
 }
 
+// GetDataType maps a column to its SQL type.
 func (d *SQLiteDialect) GetDataType(col *Column) string {
 	switch col.dataType {
 	case "uuid", "ulid", "string", "char", "text", "mediumtext", "longtext":
@@ -830,6 +855,7 @@ func (d *SQLiteDialect) GetDataType(col *Column) string {
 	}
 }
 
+// BuildCreateTable returns the CREATE TABLE statement for tb.
 func (d *SQLiteDialect) BuildCreateTable(tb *TableBuilder) string {
 	var parts []string
 	parts = append(parts, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (", escapeTableName(tb.tableName, d)))
@@ -898,6 +924,7 @@ func (d *SQLiteDialect) BuildCreateTable(tb *TableBuilder) string {
 	return strings.Join(parts, "\n")
 }
 
+// BuildModifyTable returns the ALTER TABLE statements for tb.
 func (d *SQLiteDialect) BuildModifyTable(tb *TableBuilder) []string {
 	var sqls []string
 	escapedTable := escapeTableName(tb.tableName, d)
@@ -941,14 +968,17 @@ func (d *SQLiteDialect) BuildModifyTable(tb *TableBuilder) []string {
 	return sqls
 }
 
+// BuildDropTable returns the DROP TABLE statement for tableName.
 func (d *SQLiteDialect) BuildDropTable(tableName string) string {
 	return fmt.Sprintf("DROP TABLE IF EXISTS %s", escapeTableName(tableName, d))
 }
 
+// BuildDropColumn returns the statement that drops columnName from tableName.
 func (d *SQLiteDialect) BuildDropColumn(tableName, columnName string) string {
 	return fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", escapeTableName(tableName, d), escapeColumnName(columnName, d))
 }
 
+// BuildIndexStatements returns the CREATE INDEX statements for tb.
 func (d *SQLiteDialect) BuildIndexStatements(tb *TableBuilder) []string {
 	var sqls []string
 	for _, col := range tb.columns {
@@ -969,6 +999,7 @@ func (d *SQLiteDialect) BuildIndexStatements(tb *TableBuilder) []string {
 	return sqls
 }
 
+// Placeholder returns the bind parameter for the nth argument.
 func (d *SQLiteDialect) Placeholder(_ int) string {
 	return "?"
 }

@@ -9,11 +9,13 @@ import (
 	"time"
 )
 
+// Migrator runs, rolls back and reports on migrations against one database.
 type Migrator struct {
 	db      *sql.DB
 	dialect Dialect
 }
 
+// NewMigrator returns a Migrator for db using dialect.
 func NewMigrator(db *sql.DB, dialect Dialect) *Migrator {
 	return &Migrator{
 		db:      db,
@@ -21,6 +23,7 @@ func NewMigrator(db *sql.DB, dialect Dialect) *Migrator {
 	}
 }
 
+// Init creates the olympian_migrations table if it does not exist.
 func (m *Migrator) Init() error {
 	SetDB(m.db, m.dialect)
 
@@ -54,6 +57,7 @@ func (m *Migrator) Init() error {
 	return err
 }
 
+// GetLastBatch returns the highest batch number recorded, or 0 if none.
 func (m *Migrator) GetLastBatch() (int, error) {
 	var batch sql.NullInt64
 	err := m.db.QueryRow("SELECT MAX(batch) FROM olympian_migrations").Scan(&batch)
@@ -66,6 +70,7 @@ func (m *Migrator) GetLastBatch() (int, error) {
 	return int(batch.Int64), nil
 }
 
+// GetExecutedMigrations returns the names of migrations that have run.
 func (m *Migrator) GetExecutedMigrations() (map[string]bool, error) {
 	rows, err := m.db.Query("SELECT migration FROM olympian_migrations")
 	if err != nil {
@@ -84,6 +89,7 @@ func (m *Migrator) GetExecutedMigrations() (map[string]bool, error) {
 	return executed, rows.Err()
 }
 
+// RecordMigration marks a migration as run in the given batch.
 func (m *Migrator) RecordMigration(name string, batch int) error {
 	query := fmt.Sprintf("INSERT INTO olympian_migrations (migration, batch, executed_at) VALUES (%s, %s, %s)",
 		m.dialect.Placeholder(1), m.dialect.Placeholder(2), m.dialect.Placeholder(3))
@@ -91,6 +97,7 @@ func (m *Migrator) RecordMigration(name string, batch int) error {
 	return err
 }
 
+// RemoveMigration deletes a migration's record, marking it as not run.
 func (m *Migrator) RemoveMigration(name string) error {
 	query := fmt.Sprintf("DELETE FROM olympian_migrations WHERE migration = %s", m.dialect.Placeholder(1))
 	_, err := m.exec().Exec(query, name)
@@ -130,6 +137,7 @@ func (m *Migrator) inTx(migration Migration, fn func() error) error {
 	return nil
 }
 
+// GetMigrationsFromBatch returns the migrations in a batch, newest first.
 func (m *Migrator) GetMigrationsFromBatch(batch int) ([]string, error) {
 	query := fmt.Sprintf("SELECT migration FROM olympian_migrations WHERE batch = %s ORDER BY id DESC", m.dialect.Placeholder(1))
 	rows, err := m.db.Query(query, batch)
@@ -190,6 +198,9 @@ func (m *Migrator) lock() (unlock func(), err error) {
 	}, nil
 }
 
+// Migrate runs every pending migration, in name order, as one new batch.
+// On PostgreSQL and SQLite each migration runs in its own transaction, and on
+// PostgreSQL and MySQL a database lock stops two processes migrating at once.
 func (m *Migrator) Migrate(migrations []Migration) error {
 	unlock, err := m.lock()
 	if err != nil {
@@ -250,6 +261,7 @@ func (m *Migrator) migrate(migrations []Migration) error {
 	return nil
 }
 
+// Rollback reverts the last steps batches by running their Down functions.
 func (m *Migrator) Rollback(migrations []Migration, steps int) error {
 	unlock, err := m.lock()
 	if err != nil {
@@ -319,6 +331,7 @@ func (m *Migrator) Rollback(migrations []Migration, steps int) error {
 	return nil
 }
 
+// Status prints which migrations have run and which are pending.
 func (m *Migrator) Status(migrations []Migration) error {
 	SetDB(m.db, m.dialect)
 
@@ -347,6 +360,7 @@ func (m *Migrator) Status(migrations []Migration) error {
 	return nil
 }
 
+// Reset rolls back every batch.
 func (m *Migrator) Reset(migrations []Migration) error {
 	SetDB(m.db, m.dialect)
 
@@ -372,6 +386,7 @@ func (m *Migrator) Refresh(migrations []Migration) error {
 	return m.Migrate(migrations)
 }
 
+// Fresh drops every table, then runs all migrations from scratch.
 func (m *Migrator) Fresh(migrations []Migration) error {
 	unlock, err := m.lock()
 	if err != nil {

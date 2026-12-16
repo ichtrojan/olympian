@@ -9,30 +9,37 @@ import (
 
 var registry []Migration
 
+// RegisterMigration adds a migration to the package registry, usually from an init function.
 func RegisterMigration(m Migration) {
 	registry = append(registry, m)
 }
 
+// GetMigrations returns the registered migrations.
 func GetMigrations() []Migration {
 	return registry
 }
 
+// GetTimestamp returns the current Unix time, for naming migrations.
 func GetTimestamp() int64 {
 	return time.Now().Unix()
 }
 
+// Postgres returns the PostgreSQL dialect.
 func Postgres() Dialect {
 	return &PostgresDialect{}
 }
 
+// MySQL returns the MySQL dialect.
 func MySQL() Dialect {
 	return &MySQLDialect{}
 }
 
+// SQLite returns the SQLite dialect.
 func SQLite() Dialect {
 	return &SQLiteDialect{}
 }
 
+// DropColumnIfExists drops a column, first dropping any foreign keys on it.
 func DropColumnIfExists(tableName, columnName string) error {
 	if err := dropColumnForeignKeys(tableName, columnName); err != nil {
 		return err
@@ -91,6 +98,7 @@ func dropColumnForeignKeys(tableName, columnName string) error {
 	return nil
 }
 
+// RenameColumn renames a column.
 func RenameColumn(tableName, oldName, newName string) error {
 	db, dialect := getExec()
 
@@ -103,6 +111,7 @@ func RenameColumn(tableName, oldName, newName string) error {
 	return err
 }
 
+// RenameTable renames a table.
 func RenameTable(oldName, newName string) error {
 	db, dialect := getExec()
 	query := fmt.Sprintf("ALTER TABLE %s RENAME TO %s",
@@ -112,6 +121,7 @@ func RenameTable(oldName, newName string) error {
 	return err
 }
 
+// CreateIndex creates an index on columns.
 func CreateIndex(tableName string, columns []string, indexName string) error {
 	db, dialect := getExec()
 	query := fmt.Sprintf("CREATE INDEX %s ON %s (%s)",
@@ -120,6 +130,7 @@ func CreateIndex(tableName string, columns []string, indexName string) error {
 	return err
 }
 
+// CreateUniqueIndex creates a unique index on columns.
 func CreateUniqueIndex(tableName string, columns []string, indexName string) error {
 	db, dialect := getExec()
 	query := fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)",
@@ -128,6 +139,7 @@ func CreateUniqueIndex(tableName string, columns []string, indexName string) err
 	return err
 }
 
+// DropIndex drops an index by name. It does nothing if the index does not exist.
 func DropIndex(indexName string) error {
 	db, dialect := getExec()
 
@@ -205,6 +217,7 @@ func HasColumn(tableName, columnName string) (bool, error) {
 	return exists, err
 }
 
+// DropForeignKey drops a foreign key constraint by name.
 func DropForeignKey(tableName, constraintName string) error {
 	db, dialect := getExec()
 

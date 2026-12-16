@@ -9,6 +9,7 @@ import (
 	"unicode"
 )
 
+// Seeder is a named function that inserts data.
 type Seeder struct {
 	Name string
 	Run  func() error
@@ -16,19 +17,23 @@ type Seeder struct {
 
 var seederRegistry []Seeder
 
+// RegisterSeeder adds a seeder to the package registry.
 func RegisterSeeder(s Seeder) {
 	seederRegistry = append(seederRegistry, s)
 }
 
+// GetSeeders returns the registered seeders.
 func GetSeeders() []Seeder {
 	return seederRegistry
 }
 
+// SeederRunner runs seeders against one database.
 type SeederRunner struct {
 	db      *sql.DB
 	dialect Dialect
 }
 
+// NewSeederRunner returns a SeederRunner for db using dialect.
 func NewSeederRunner(db *sql.DB, dialect Dialect) *SeederRunner {
 	return &SeederRunner{
 		db:      db,
@@ -36,6 +41,7 @@ func NewSeederRunner(db *sql.DB, dialect Dialect) *SeederRunner {
 	}
 }
 
+// Run runs seeders in order and stops at the first error.
 func (sr *SeederRunner) Run(seeders []Seeder) error {
 	if len(seeders) == 0 {
 		fmt.Println("No seeders to run")
@@ -54,6 +60,7 @@ func (sr *SeederRunner) Run(seeders []Seeder) error {
 	return nil
 }
 
+// RunSpecific runs only the seeders with the given names.
 func (sr *SeederRunner) RunSpecific(seeders []Seeder, names ...string) error {
 	nameSet := make(map[string]bool)
 	for _, name := range names {
@@ -74,9 +81,11 @@ func (sr *SeederRunner) RunSpecific(seeders []Seeder, names ...string) error {
 	return sr.Run(toRun)
 }
 
+// Seed inserts records into tableName. Each record is a struct, a map or a slice of either;
+// struct fields map to columns by their db tag, then json tag, then snake_case name.
 func Seed(tableName string, data ...interface{}) error {
-	db, dialect := GetDB()
-	if db == nil {
+	db, dialect := getExec()
+	if db == (*sql.DB)(nil) {
 		return fmt.Errorf("database connection not set")
 	}
 
@@ -89,7 +98,7 @@ func Seed(tableName string, data ...interface{}) error {
 	return nil
 }
 
-func seedRecord(db *sql.DB, dialect Dialect, tableName string, record interface{}) error {
+func seedRecord(db execer, dialect Dialect, tableName string, record interface{}) error {
 	v := reflect.ValueOf(record)
 	if v.Kind() == reflect.Ptr {
 		v = v.Elem()
@@ -107,7 +116,7 @@ func seedRecord(db *sql.DB, dialect Dialect, tableName string, record interface{
 	return seedSingleRecord(db, dialect, tableName, record)
 }
 
-func seedSingleRecord(db *sql.DB, dialect Dialect, tableName string, record interface{}) error {
+func seedSingleRecord(db execer, dialect Dialect, tableName string, record interface{}) error {
 	columns, values, placeholders := extractColumnsAndValues(record, dialect)
 	if len(columns) == 0 {
 		return nil
@@ -205,31 +214,24 @@ func convertValue(v reflect.Value) interface{} {
 		return t.Format("2006-01-02 15:04:05")
 	}
 
-	if v.Type() == reflect.TypeOf(&time.Time{}) {
-		if v.IsNil() {
-			return nil
-		}
-		t := v.Interface().(*time.Time)
-		if t.IsZero() {
-			return nil
-		}
-		return t.Format("2006-01-02 15:04:05")
-	}
-
 	return v.Interface()
 }
 
+// toSnakeCase converts a Go field name to a column name, keeping acronyms
+// together: UserID -> user_id, HTTPServer -> http_server.
 func toSnakeCase(s string) string {
+	runes := []rune(s)
 	var result strings.Builder
-	for i, r := range s {
+	for i, r := range runes {
 		if unicode.IsUpper(r) {
-			if i > 0 {
+			prevLower := i > 0 && !unicode.IsUpper(runes[i-1])
+			acronymEnd := i > 0 && i+1 < len(runes) && unicode.IsUpper(runes[i-1]) && unicode.IsLower(runes[i+1])
+			if prevLower || acronymEnd {
 				result.WriteRune('_')
 			}
-			result.WriteRune(unicode.ToLower(r))
-		} else {
-			result.WriteRune(r)
+			r = unicode.ToLower(r)
 		}
+		result.WriteRune(r)
 	}
 	return result.String()
 }

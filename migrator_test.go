@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
+	"strings"
 )
 
 func TestMigratorInit(t *testing.T) {
@@ -329,5 +330,101 @@ func TestRecordAndRemoveMigration(t *testing.T) {
 
 	if count != 0 {
 		t.Errorf("Expected 0 migration records after removal, got %d", count)
+	}
+}
+
+func usersMigrations(ups *int) []Migration {
+	return []Migration{{
+		Name: "001_create_users",
+		Up: func() error {
+			*ups++
+			return Table("users").Create(func() { Increments("id"); String("email") })
+		},
+		Down: func() error { return Table("users").Drop() },
+	}}
+}
+
+func TestMigratorRefresh(t *testing.T) {
+	db := setupTestDB(t)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	m := NewMigrator(db, SQLite())
+	if err := m.Init(); err != nil {
+		t.Fatal(err)
+	}
+	ups := 0
+	migs := usersMigrations(&ups)
+	if err := m.Migrate(migs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO users (email) VALUES ('a@x.io')"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.Refresh(migs); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if ups != 2 || rows != 0 {
+		t.Errorf("Refresh should roll back and re-run: ups=%d rows=%d", ups, rows)
+	}
+}
+
+func TestMigratorFresh(t *testing.T) {
+	db := setupTestDB(t)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	m := NewMigrator(db, SQLite())
+	if err := m.Init(); err != nil {
+		t.Fatal(err)
+	}
+	// a table no migration knows about, which Fresh must drop too
+	if _, err := db.Exec(`CREATE TABLE "order" (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	ups := 0
+	migs := usersMigrations(&ups)
+	if err := m.Migrate(migs); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.Fresh(migs); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := HasTable("order"); ok {
+		t.Error("Fresh should drop every table")
+	}
+	if ok, _ := HasTable("users"); !ok || ups != 2 {
+		t.Errorf("Fresh should re-run migrations: users=%v ups=%d", ok, ups)
+	}
+	var recorded int
+	if err := db.QueryRow("SELECT COUNT(*) FROM olympian_migrations").Scan(&recorded); err != nil {
+		t.Fatal(err)
+	}
+	if recorded != 1 {
+		t.Errorf("expected 1 recorded migration, got %d", recorded)
+	}
+}
+
+func TestRollbackMissingMigrationFile(t *testing.T) {
+	db := setupTestDB(t)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	m := NewMigrator(db, SQLite())
+	if err := m.Init(); err != nil {
+		t.Fatal(err)
+	}
+	ups := 0
+	if err := m.Migrate(usersMigrations(&ups)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Rollback(nil, 1); err == nil || !strings.Contains(err.Error(), "migration file not found") {
+		t.Errorf("expected missing-file error, got %v", err)
 	}
 }
