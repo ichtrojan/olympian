@@ -590,7 +590,7 @@ func TestModifyTableForeignKeys(t *testing.T) {
 }
 
 func TestChangeColumnWithForeignKey(t *testing.T) {
-	t.Run("MySQL Change with FK drops and re-adds constraint", func(t *testing.T) {
+	t.Run("MySQL Change with FK re-adds constraint", func(t *testing.T) {
 		dialect := &MySQLDialect{}
 		tb := &TableBuilder{
 			tableName: "users",
@@ -609,20 +609,16 @@ func TestChangeColumnWithForeignKey(t *testing.T) {
 
 		sqls := dialect.BuildModifyTable(tb)
 
-		foundDrop := false
 		foundAdd := false
 		for _, sql := range sqls {
-			if strings.Contains(sql, "DROP FOREIGN KEY") && strings.Contains(sql, "fk_users_business_id") {
-				foundDrop = true
+			if strings.Contains(sql, "IF EXISTS") {
+				t.Errorf("MySQL has no DROP FOREIGN KEY IF EXISTS: %s", sql)
 			}
 			if strings.Contains(sql, "ADD CONSTRAINT fk_users_business_id") &&
 				strings.Contains(sql, "REFERENCES businesses(id)") &&
 				strings.Contains(sql, "ON DELETE CASCADE") {
 				foundAdd = true
 			}
-		}
-		if !foundDrop {
-			t.Error("Should drop existing FK constraint before re-adding")
 		}
 		if !foundAdd {
 			t.Error("Should re-add FK constraint after column change")

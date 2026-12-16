@@ -293,6 +293,20 @@ olympian.RememberToken()  // Adds remember_token VARCHAR(100) nullable
 ```go
 olympian.TimestampsTz()   // Timezone-aware created_at and updated_at
 olympian.SoftDeletesTz()  // Timezone-aware deleted_at
+olympian.TimestampTz("created_at").UseCurrent()                 // TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+olympian.Uuid("id").Primary().DefaultRaw("gen_random_uuid()")   // unquoted SQL default
+```
+
+`Default("now()")` quotes its value, so Postgres stores the time the table was created. Use `UseCurrent()` or `DefaultRaw(...)` for SQL expressions.
+
+### Composite Keys, Partial and Expression Indexes
+
+```go
+olympian.PrimaryKey("user_id", "contact_id")   // CONSTRAINT pk_<table> PRIMARY KEY (...); .Name() overrides
+
+olympian.CompIndex("from_id", "to_id").Unique().Where("status = 'open'").Name("contact_requests_open")  // Where: Postgres/SQLite only
+
+olympian.IndexExpr("least(from_id, to_id)", "greatest(from_id, to_id)").Name("messages_pair")  // name required
 ```
 
 ## Table Operations
@@ -424,21 +438,23 @@ db, dialect := olympian.GetDB()
 // Run raw SQL
 _, err := db.Exec("CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"")
 
-// Use in migrations
+// Use in migrations: olympian.Exec joins the migration's transaction
 {
     Name: "add_postgis_extension",
     Up: func() error {
-        db, _ := olympian.GetDB()
-        _, err := db.Exec("CREATE EXTENSION IF NOT EXISTS postgis")
+        _, err := olympian.Exec("CREATE EXTENSION IF NOT EXISTS postgis")
         return err
     },
     Down: func() error {
-        db, _ := olympian.GetDB()
-        _, err := db.Exec("DROP EXTENSION IF EXISTS postgis")
+        _, err := olympian.Exec("DROP EXTENSION IF EXISTS postgis")
         return err
     },
 }
 ```
+
+On Postgres and SQLite each migration runs in one transaction with its `olympian_migrations` row, so a failure leaves nothing half-built. SQL sent through `GetDB()` runs outside that transaction, and olympian prints a warning naming the migration when that happens. For statements Postgres refuses inside a transaction, such as `CREATE INDEX CONCURRENTLY`, set `NoTransaction: true` on the `Migration`. MySQL commits DDL implicitly, so its migrations are not wrapped.
+
+On Postgres and MySQL, `Migrate`, `Rollback` and `Fresh` hold a database lock, so app instances starting together don't run the same migrations twice: the second waits, then finds nothing pending. The lock holds its own connection, so the pool needs at least two.
 
 ## Complete Migration Example
 

@@ -3,14 +3,52 @@ package olympian
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"sync"
 )
 
 var (
 	globalDB      *sql.DB
 	globalDialect Dialect
+	currentTx     *sql.Tx
+	currentMigr   string // name of the migration running in currentTx
+	warnedGetDB   bool   // GetDB warning already printed for currentMigr
 	mu            sync.RWMutex
 )
+
+// execer is satisfied by both *sql.DB and *sql.Tx, so schema helpers run on
+// the migration's transaction when there is one.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// getExec returns the current executor: the running migration's transaction,
+// or the *sql.DB set with SetDB.
+func getExec() (execer, Dialect) {
+	mu.RLock()
+	defer mu.RUnlock()
+	if currentTx != nil {
+		return currentTx, globalDialect
+	}
+	return globalDB, globalDialect
+}
+
+func setTx(tx *sql.Tx, migration string) {
+	mu.Lock()
+	defer mu.Unlock()
+	currentTx = tx
+	currentMigr = migration
+	warnedGetDB = false
+}
+
+// Exec runs raw SQL on the current executor, so inside a migration it joins
+// the migration's transaction. Prefer it over GetDB().Exec in migrations.
+func Exec(query string, args ...any) (sql.Result, error) {
+	ex, _ := getExec()
+	return ex.Exec(query, args...)
+}
 
 func SetDB(db *sql.DB, dialect Dialect) {
 	mu.Lock()
@@ -19,9 +57,15 @@ func SetDB(db *sql.DB, dialect Dialect) {
 	globalDialect = dialect
 }
 
+// GetDB returns the underlying *sql.DB. Inside a transactional migration, SQL
+// run on it bypasses the migration's transaction; use Exec there instead.
 func GetDB() (*sql.DB, Dialect) {
-	mu.RLock()
-	defer mu.RUnlock()
+	mu.Lock()
+	defer mu.Unlock()
+	if currentTx != nil && !warnedGetDB {
+		warnedGetDB = true
+		fmt.Fprintf(os.Stderr, "olympian: warning: migration %s called GetDB() inside its transaction; SQL run on it bypasses the transaction. Use olympian.Exec, or set NoTransaction: true.\n", currentMigr)
+	}
 	return globalDB, globalDialect
 }
 
@@ -29,6 +73,9 @@ type Migration struct {
 	Name string
 	Up   func() error
 	Down func() error
+	// NoTransaction runs the migration outside a transaction, for statements
+	// such as CREATE INDEX CONCURRENTLY that Postgres refuses inside one.
+	NoTransaction bool
 }
 
 type TableBuilder struct {
@@ -36,10 +83,11 @@ type TableBuilder struct {
 	columns           []*Column
 	operation         string
 	dialect           Dialect
-	db                *sql.DB
+	db                execer
 	foreignKeys       []*ForeignKey
 	uniqueConstraints []*UniqueConstraint
 	compositeIndexes  []*CompositeIndex
+	primaryKey        *PrimaryKeyConstraint
 }
 
 type Column struct {
@@ -49,6 +97,7 @@ type Column struct {
 	primary       bool
 	unique        bool
 	defaultValue  *string
+	defaultRaw    *string
 	afterColumn   *string
 	firstColumn   bool
 	autoIncrement bool
@@ -73,6 +122,15 @@ type CompositeIndex struct {
 	columns []string
 	name    string
 	desc    map[string]bool
+	unique  bool
+	where   string
+	expr    bool // columns are raw SQL expressions, written verbatim
+}
+
+// PrimaryKeyConstraint is a table-level (possibly composite) primary key.
+type PrimaryKeyConstraint struct {
+	columns []string
+	name    string
 }
 
 type ForeignKey struct {
@@ -89,7 +147,7 @@ type UniqueConstraint struct {
 }
 
 func Table(name string) *TableBuilder {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 	return &TableBuilder{
 		tableName:         name,
 		columns:           make([]*Column, 0),
@@ -106,6 +164,9 @@ func (tb *TableBuilder) Create(fn func()) error {
 	currentBuilder = tb
 	fn()
 
+	if err := tb.validate(); err != nil {
+		return err
+	}
 	query := tb.dialect.BuildCreateTable(tb)
 	_, err := tb.db.Exec(query)
 	if err != nil {
@@ -120,6 +181,21 @@ func (tb *TableBuilder) Modify(fn func()) error {
 	currentBuilder = tb
 	fn()
 
+	if err := tb.validate(); err != nil {
+		return err
+	}
+	if _, isMySQL := tb.dialect.(*MySQLDialect); isMySQL {
+		// MySQL can't modify a column used by a foreign key, and has no
+		// DROP FOREIGN KEY IF EXISTS: drop existing ones first; they are re-added below.
+		for _, col := range tb.columns {
+			if col.isChange && col.refTable != "" && col.refColumn != "" {
+				if err := dropColumnForeignKeys(tb.tableName, col.name); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	sqls := tb.dialect.BuildModifyTable(tb)
 	for _, query := range sqls {
 		if _, err := tb.db.Exec(query); err != nil {
@@ -133,7 +209,45 @@ func (tb *TableBuilder) Modify(fn func()) error {
 // indexExecutor is an optional interface a Dialect may implement to take full
 // control of index statement execution (e.g. MySQL idempotency pre-checks).
 type indexExecutor interface {
-	ExecuteIndexStatements(db *sql.DB, tb *TableBuilder) error
+	ExecuteIndexStatements(db execer, tb *TableBuilder) error
+}
+
+// validate rejects definitions that would otherwise produce invalid or
+// silently wrong SQL.
+func (tb *TableBuilder) validate() error {
+	if tb.primaryKey != nil {
+		for _, col := range tb.columns {
+			if col.primary {
+				return fmt.Errorf("table %s: PrimaryKey(...) cannot be combined with column %s's Primary()", tb.tableName, col.name)
+			}
+		}
+	}
+	if _, isSQLite := tb.dialect.(*SQLiteDialect); isSQLite && tb.operation == "modify" {
+		for _, col := range tb.columns {
+			if col.isChange {
+				return fmt.Errorf("table %s: SQLite cannot change column %s; recreate the table instead", tb.tableName, col.name)
+			}
+			if col.refTable != "" {
+				return fmt.Errorf("table %s: SQLite cannot add a foreign key to existing table (column %s); define it in Create", tb.tableName, col.name)
+			}
+		}
+		if len(tb.foreignKeys) > 0 {
+			return fmt.Errorf("table %s: SQLite cannot add a foreign key to an existing table; define it in Create", tb.tableName)
+		}
+		if tb.primaryKey != nil {
+			return fmt.Errorf("table %s: SQLite cannot add a primary key to an existing table; define it in Create", tb.tableName)
+		}
+	}
+	_, isMySQL := tb.dialect.(*MySQLDialect)
+	for _, ci := range tb.compositeIndexes {
+		if ci.where != "" && isMySQL {
+			return fmt.Errorf("table %s: partial indexes are not supported on MySQL", tb.tableName)
+		}
+		if ci.expr && ci.name == "" {
+			return fmt.Errorf("table %s: IndexExpr(...) requires .Name(...)", tb.tableName)
+		}
+	}
+	return nil
 }
 
 func executeIndexStatements(tb *TableBuilder) error {
@@ -329,6 +443,16 @@ func Timestamp(name string) *ColumnBuilder {
 		dataType: "timestamp",
 		nullable: false,
 	}
+	if currentBuilder != nil {
+		currentBuilder.columns = append(currentBuilder.columns, col)
+	}
+	return &ColumnBuilder{column: col}
+}
+
+// TimestampTz creates a time-zone-aware timestamp: TIMESTAMPTZ on Postgres,
+// TIMESTAMP (stored as UTC) on MySQL, TEXT on SQLite.
+func TimestampTz(name string) *ColumnBuilder {
+	col := &Column{name: name, dataType: "timestamptz", nullable: false}
 	if currentBuilder != nil {
 		currentBuilder.columns = append(currentBuilder.columns, col)
 	}
@@ -552,8 +676,8 @@ func Timestamps() {
 }
 
 func TimestampsTz() {
-	Timestamp("created_at").Nullable()
-	Timestamp("updated_at").Nullable()
+	TimestampTz("created_at").Nullable()
+	TimestampTz("updated_at").Nullable()
 }
 
 func SoftDeletes() {
@@ -561,7 +685,7 @@ func SoftDeletes() {
 }
 
 func SoftDeletesTz() {
-	Timestamp("deleted_at").Nullable()
+	TimestampTz("deleted_at").Nullable()
 }
 
 // Morphs adds polymorphic columns: {name}_id (UUID) and {name}_type (VARCHAR).
@@ -581,6 +705,34 @@ func RememberToken() {
 	String("remember_token").Length(100).Nullable()
 }
 
+// PrimaryKey declares a table-level primary key, e.g. PrimaryKey("user_id", "contact_id").
+// The constraint is named pk_<table> unless .Name(...) is given.
+func PrimaryKey(columns ...string) *PrimaryKeyBuilder {
+	pk := &PrimaryKeyConstraint{columns: columns}
+	if currentBuilder != nil {
+		currentBuilder.primaryKey = pk
+	}
+	return &PrimaryKeyBuilder{pk: pk}
+}
+
+type PrimaryKeyBuilder struct {
+	pk *PrimaryKeyConstraint
+}
+
+func (pkb *PrimaryKeyBuilder) Name(name string) *PrimaryKeyBuilder {
+	pkb.pk.name = name
+	return pkb
+}
+
+// IndexExpr creates an index on SQL expressions, written verbatim, e.g.
+// IndexExpr("least(a, b)", "greatest(a, b)").Name("pair"). A name is required.
+// Expressions are trusted migration code, never user input.
+func IndexExpr(exprs ...string) *CompositeIndexBuilder {
+	cib := CompIndex(exprs...)
+	cib.ci.expr = true
+	return cib
+}
+
 // CompIndex creates a composite index on multiple columns.
 // Usage: CompIndex("col1", "col2") or CompIndex("col1", "col2").Name("custom_name")
 func CompIndex(columns ...string) *CompositeIndexBuilder {
@@ -597,6 +749,19 @@ type CompositeIndexBuilder struct {
 
 func (cib *CompositeIndexBuilder) Name(name string) *CompositeIndexBuilder {
 	cib.ci.name = name
+	return cib
+}
+
+// Unique makes the index a unique index.
+func (cib *CompositeIndexBuilder) Unique() *CompositeIndexBuilder {
+	cib.ci.unique = true
+	return cib
+}
+
+// Where makes the index partial (Postgres, SQLite). cond is raw SQL from the
+// migration author. Create/Modify return an error on MySQL.
+func (cib *CompositeIndexBuilder) Where(cond string) *CompositeIndexBuilder {
+	cib.ci.where = cond
 	return cib
 }
 
@@ -631,6 +796,19 @@ func (cb *ColumnBuilder) Default(value interface{}) *ColumnBuilder {
 	val := fmt.Sprintf("%v", value)
 	cb.column.defaultValue = &val
 	return cb
+}
+
+// DefaultRaw sets a default written as given, never quoted, e.g.
+// DefaultRaw("gen_random_uuid()"). It takes precedence over Default. The
+// caller owns portability across dialects.
+func (cb *ColumnBuilder) DefaultRaw(expr string) *ColumnBuilder {
+	cb.column.defaultRaw = &expr
+	return cb
+}
+
+// UseCurrent defaults the column to CURRENT_TIMESTAMP.
+func (cb *ColumnBuilder) UseCurrent() *ColumnBuilder {
+	return cb.DefaultRaw("CURRENT_TIMESTAMP")
 }
 
 func (cb *ColumnBuilder) After(columnName string) *ColumnBuilder {

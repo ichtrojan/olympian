@@ -37,13 +37,13 @@ func DropColumnIfExists(tableName, columnName string) error {
 	if err := dropColumnForeignKeys(tableName, columnName); err != nil {
 		return err
 	}
-	db, dialect := GetDB()
+	db, dialect := getExec()
 	_, err := db.Exec(dialect.BuildDropColumn(tableName, columnName))
 	return err
 }
 
 func dropColumnForeignKeys(tableName, columnName string) error {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 
 	var (
 		query string
@@ -92,7 +92,7 @@ func dropColumnForeignKeys(tableName, columnName string) error {
 }
 
 func RenameColumn(tableName, oldName, newName string) error {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 
 	query := fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s",
 		escapeTableName(tableName, dialect),
@@ -104,7 +104,7 @@ func RenameColumn(tableName, oldName, newName string) error {
 }
 
 func RenameTable(oldName, newName string) error {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 	query := fmt.Sprintf("ALTER TABLE %s RENAME TO %s",
 		escapeTableName(oldName, dialect),
 		escapeTableName(newName, dialect))
@@ -113,7 +113,7 @@ func RenameTable(oldName, newName string) error {
 }
 
 func CreateIndex(tableName string, columns []string, indexName string) error {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 	query := fmt.Sprintf("CREATE INDEX %s ON %s (%s)",
 		indexName, escapeTableName(tableName, dialect), escapeColumnList(columns, dialect))
 	_, err := db.Exec(query)
@@ -121,7 +121,7 @@ func CreateIndex(tableName string, columns []string, indexName string) error {
 }
 
 func CreateUniqueIndex(tableName string, columns []string, indexName string) error {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 	query := fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)",
 		indexName, escapeTableName(tableName, dialect), escapeColumnList(columns, dialect))
 	_, err := db.Exec(query)
@@ -129,7 +129,7 @@ func CreateUniqueIndex(tableName string, columns []string, indexName string) err
 }
 
 func DropIndex(indexName string) error {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 
 	switch dialect.(type) {
 	case *MySQLDialect:
@@ -155,13 +155,13 @@ func DropIndex(indexName string) error {
 
 // HasTable checks if a table exists in the database.
 func HasTable(tableName string) (bool, error) {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 	var query string
 	switch dialect.(type) {
 	case *PostgresDialect:
 		query = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)"
 	case *MySQLDialect:
-		query = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = ?)"
+		query = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)"
 	case *SQLiteDialect:
 		query = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?)"
 	}
@@ -172,13 +172,13 @@ func HasTable(tableName string) (bool, error) {
 
 // HasColumn checks if a column exists in a table.
 func HasColumn(tableName, columnName string) (bool, error) {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 	var query string
 	switch dialect.(type) {
 	case *PostgresDialect:
 		query = "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2)"
 	case *MySQLDialect:
-		query = "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = ? AND column_name = ?)"
+		query = "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?)"
 	case *SQLiteDialect:
 		// SQLite doesn't support parameterized PRAGMA, use information from table_info
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", tableName))
@@ -206,7 +206,7 @@ func HasColumn(tableName, columnName string) (bool, error) {
 }
 
 func DropForeignKey(tableName, constraintName string) error {
-	db, dialect := GetDB()
+	db, dialect := getExec()
 
 	var query string
 	switch dialect.(type) {

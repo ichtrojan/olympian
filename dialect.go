@@ -1,8 +1,8 @@
 package olympian
 
 import (
-	"database/sql"
 	"fmt"
+	"hash/fnv"
 	"strings"
 )
 
@@ -19,6 +19,19 @@ type Dialect interface {
 type PostgresDialect struct{}
 type MySQLDialect struct{}
 type SQLiteDialect struct{}
+
+// TransactionalDDL reports whether schema changes can be rolled back, so the
+// migrator runs each migration in one transaction. MySQL commits DDL implicitly.
+func (d *PostgresDialect) TransactionalDDL() bool { return true }
+func (d *MySQLDialect) TransactionalDDL() bool    { return false }
+func (d *SQLiteDialect) TransactionalDDL() bool   { return true }
+
+// transactionalDDL checks the optional TransactionalDDL method, so custom
+// Dialects written before v1.6 keep compiling (and run without a transaction).
+func transactionalDDL(d Dialect) bool {
+	t, ok := d.(interface{ TransactionalDDL() bool })
+	return ok && t.TransactionalDDL()
+}
 
 var reservedKeywords = map[string]bool{
 	// SQL clauses and DML
@@ -111,12 +124,105 @@ func escapeColumnList(columns []string, dialect Dialect) string {
 	return strings.Join(escaped, ", ")
 }
 
+// defaultSQL renders a column's default value for a DEFAULT clause, or "" if
+// it has none. A raw default wins and is never quoted.
+func defaultSQL(col *Column, dialect Dialect) string {
+	if col.defaultRaw != nil {
+		return *col.defaultRaw
+	}
+	if col.defaultValue == nil {
+		return ""
+	}
+	if col.dataType == "boolean" || col.dataType == "integer" || col.dataType == "bigint" {
+		return *col.defaultValue
+	}
+	return quoteLiteral(*col.defaultValue, dialect)
+}
+
+// quoteLiteral renders s as a SQL string literal, doubling single quotes (and,
+// on MySQL, escaping backslashes, which it treats as escapes by default).
+func quoteLiteral(s string, dialect Dialect) string {
+	if _, isMySQL := dialect.(*MySQLDialect); isMySQL {
+		s = strings.ReplaceAll(s, `\`, `\\`)
+	}
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// maxIdentifierLen is the shortest identifier limit across dialects
+// (Postgres truncates at 63 bytes, MySQL rejects over 64).
+const maxIdentifierLen = 63
+
+// autoIndexName builds idx_<table>_<cols>. Names over the limit are cut and
+// given a hash suffix: Postgres would otherwise truncate two long names to
+// the same identifier, and IF NOT EXISTS would silently skip the second index.
+func autoIndexName(table string, columns ...string) string {
+	name := fmt.Sprintf("idx_%s_%s", table, strings.Join(columns, "_"))
+	if len(name) <= maxIdentifierLen {
+		return name
+	}
+	h := fnv.New32a()
+	h.Write([]byte(name))
+	return fmt.Sprintf("%s_%08x", name[:maxIdentifierLen-9], h.Sum32())
+}
+
+// primaryKeyName returns the table-level primary key's constraint name.
+func primaryKeyName(tb *TableBuilder) string {
+	if tb.primaryKey.name != "" {
+		return tb.primaryKey.name
+	}
+	return "pk_" + tb.tableName
+}
+
+// buildPrimaryKeyConstraint renders a table-level PRIMARY KEY clause for
+// CREATE TABLE, or "" if the table has none.
+func buildPrimaryKeyConstraint(tb *TableBuilder, dialect Dialect) string {
+	if tb.primaryKey == nil {
+		return ""
+	}
+	return fmt.Sprintf("  CONSTRAINT %s PRIMARY KEY (%s)", primaryKeyName(tb), escapeColumnList(tb.primaryKey.columns, dialect))
+}
+
+// buildAlterAddPrimaryKey renders ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY.
+func buildAlterAddPrimaryKey(tb *TableBuilder, dialect Dialect) string {
+	return fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s PRIMARY KEY (%s)",
+		escapeTableName(tb.tableName, dialect), primaryKeyName(tb), escapeColumnList(tb.primaryKey.columns, dialect))
+}
+
+// buildCompositeIndexSQL renders a CompIndex/IndexExpr as a CREATE INDEX
+// statement and returns it with the index's resolved name.
+func buildCompositeIndexSQL(tb *TableBuilder, ci *CompositeIndex, dialect Dialect) (name, query string) {
+	name = ci.name
+	if name == "" {
+		name = autoIndexName(tb.tableName, ci.columns...)
+	}
+	create := "CREATE INDEX"
+	if ci.unique {
+		create = "CREATE UNIQUE INDEX"
+	}
+	if _, isMySQL := dialect.(*MySQLDialect); !isMySQL {
+		create += " IF NOT EXISTS" // MySQL checks information_schema instead
+	}
+	query = fmt.Sprintf("%s %s ON %s (%s)", create, name, escapeTableName(tb.tableName, dialect), buildCompositeIndexColumns(ci, dialect))
+	if ci.where != "" {
+		query += " WHERE " + ci.where
+	}
+	return name, query
+}
+
 // buildCompositeIndexColumns renders a composite index's column list, appending
-// " DESC" to any column marked descending.
+// " DESC" to any column marked descending. Expression entries are written
+// verbatim (each in its own parentheses on MySQL, as functional key parts).
 func buildCompositeIndexColumns(ci *CompositeIndex, dialect Dialect) string {
+	_, isMySQL := dialect.(*MySQLDialect)
 	parts := make([]string, len(ci.columns))
 	for i, col := range ci.columns {
 		s := escapeColumnName(col, dialect)
+		if ci.expr {
+			s = col
+			if isMySQL {
+				s = "(" + col + ")"
+			}
+		}
 		if ci.desc[col] {
 			s += " DESC"
 		}
@@ -244,6 +350,8 @@ func (d *PostgresDialect) GetDataType(col *Column) string {
 		return "BOOLEAN"
 	case "timestamp":
 		return "TIMESTAMP"
+	case "timestamptz":
+		return "TIMESTAMPTZ"
 	case "date":
 		return "DATE"
 	case "time":
@@ -281,12 +389,8 @@ func (d *PostgresDialect) BuildCreateTable(tb *TableBuilder) string {
 		if col.unique && !col.primary {
 			def += " UNIQUE"
 		}
-		if col.defaultValue != nil {
-			if col.dataType == "boolean" || col.dataType == "integer" || col.dataType == "bigint" {
-				def += fmt.Sprintf(" DEFAULT %s", *col.defaultValue)
-			} else {
-				def += fmt.Sprintf(" DEFAULT '%s'", *col.defaultValue)
-			}
+		if dv := defaultSQL(col, d); dv != "" {
+			def += " DEFAULT " + dv
 		}
 		columnDefs = append(columnDefs, def)
 
@@ -294,7 +398,7 @@ func (d *PostgresDialect) BuildCreateTable(tb *TableBuilder) string {
 		if col.dataType == "enum" && len(col.enumValues) > 0 {
 			var enumVals []string
 			for _, v := range col.enumValues {
-				enumVals = append(enumVals, fmt.Sprintf("'%s'", v))
+				enumVals = append(enumVals, quoteLiteral(v, d))
 			}
 			checkConstraint := fmt.Sprintf("  CONSTRAINT chk_%s_%s CHECK (%s IN (%s))",
 				tb.tableName, col.name, escapeColumnName(col.name, d), strings.Join(enumVals, ", "))
@@ -312,6 +416,10 @@ func (d *PostgresDialect) BuildCreateTable(tb *TableBuilder) string {
 	// Add foreign keys defined using Foreign()
 	for _, fk := range tb.foreignKeys {
 		columnDefs = append(columnDefs, buildFKConstraintFromFK(tb.tableName, fk, d, true))
+	}
+
+	if pk := buildPrimaryKeyConstraint(tb, d); pk != "" {
+		columnDefs = append(columnDefs, pk)
 	}
 
 	// Add composite unique constraints
@@ -352,15 +460,9 @@ func (d *PostgresDialect) BuildModifyTable(tb *TableBuilder) []string {
 			}
 
 			// Change default
-			if col.defaultValue != nil {
-				var defaultVal string
-				if col.dataType == "boolean" || col.dataType == "integer" || col.dataType == "bigint" {
-					defaultVal = *col.defaultValue
-				} else {
-					defaultVal = fmt.Sprintf("'%s'", *col.defaultValue)
-				}
+			if dv := defaultSQL(col, d); dv != "" {
 				sqls = append(sqls, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET DEFAULT %s",
-					escapedTable, colName, defaultVal))
+					escapedTable, colName, dv))
 			}
 
 			// Handle foreign key on changed column: drop old FK and re-add
@@ -376,12 +478,8 @@ func (d *PostgresDialect) BuildModifyTable(tb *TableBuilder) []string {
 			if !col.nullable {
 				query += " NOT NULL"
 			}
-			if col.defaultValue != nil {
-				if col.dataType == "boolean" || col.dataType == "integer" || col.dataType == "bigint" {
-					query += fmt.Sprintf(" DEFAULT %s", *col.defaultValue)
-				} else {
-					query += fmt.Sprintf(" DEFAULT '%s'", *col.defaultValue)
-				}
+			if dv := defaultSQL(col, d); dv != "" {
+				query += " DEFAULT " + dv
 			}
 			sqls = append(sqls, query)
 
@@ -389,7 +487,7 @@ func (d *PostgresDialect) BuildModifyTable(tb *TableBuilder) []string {
 			if col.dataType == "enum" && len(col.enumValues) > 0 {
 				var enumVals []string
 				for _, v := range col.enumValues {
-					enumVals = append(enumVals, fmt.Sprintf("'%s'", v))
+					enumVals = append(enumVals, quoteLiteral(v, d))
 				}
 				checkConstraint := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT chk_%s_%s CHECK (%s IN (%s))",
 					escapedTable, tb.tableName, col.name, escapeColumnName(col.name, d), strings.Join(enumVals, ", "))
@@ -401,6 +499,10 @@ func (d *PostgresDialect) BuildModifyTable(tb *TableBuilder) []string {
 				sqls = append(sqls, buildAlterAddFK(tb.tableName, col, d))
 			}
 		}
+	}
+
+	if tb.primaryKey != nil {
+		sqls = append(sqls, buildAlterAddPrimaryKey(tb, d))
 	}
 
 	// Add foreign keys defined using Foreign()
@@ -425,7 +527,7 @@ func (d *PostgresDialect) BuildIndexStatements(tb *TableBuilder) []string {
 		if col.hasIndex {
 			indexName := col.indexName
 			if indexName == "" {
-				indexName = fmt.Sprintf("idx_%s_%s", tb.tableName, col.name)
+				indexName = autoIndexName(tb.tableName, col.name)
 			}
 			sql := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)",
 				indexName, escapeTableName(tb.tableName, d), escapeColumnName(col.name, d))
@@ -433,12 +535,7 @@ func (d *PostgresDialect) BuildIndexStatements(tb *TableBuilder) []string {
 		}
 	}
 	for _, ci := range tb.compositeIndexes {
-		indexName := ci.name
-		if indexName == "" {
-			indexName = fmt.Sprintf("idx_%s_%s", tb.tableName, strings.Join(ci.columns, "_"))
-		}
-		sql := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)",
-			indexName, escapeTableName(tb.tableName, d), buildCompositeIndexColumns(ci, d))
+		_, sql := buildCompositeIndexSQL(tb, ci, d)
 		sqls = append(sqls, sql)
 	}
 	return sqls
@@ -489,7 +586,7 @@ func (d *MySQLDialect) GetDataType(col *Column) string {
 		baseType = "DOUBLE"
 	case "boolean":
 		return "TINYINT(1)"
-	case "timestamp":
+	case "timestamp", "timestamptz":
 		return "TIMESTAMP"
 	case "date":
 		return "DATE"
@@ -505,7 +602,7 @@ func (d *MySQLDialect) GetDataType(col *Column) string {
 		if len(col.enumValues) > 0 {
 			var enumVals []string
 			for _, v := range col.enumValues {
-				enumVals = append(enumVals, fmt.Sprintf("'%s'", v))
+				enumVals = append(enumVals, quoteLiteral(v, d))
 			}
 			return fmt.Sprintf("ENUM(%s)", strings.Join(enumVals, ", "))
 		}
@@ -543,15 +640,11 @@ func (d *MySQLDialect) BuildCreateTable(tb *TableBuilder) string {
 		if col.unique && !col.primary {
 			def += " UNIQUE"
 		}
-		if col.defaultValue != nil {
-			if col.dataType == "boolean" || col.dataType == "integer" || col.dataType == "bigint" {
-				def += fmt.Sprintf(" DEFAULT %s", *col.defaultValue)
-			} else {
-				def += fmt.Sprintf(" DEFAULT '%s'", *col.defaultValue)
-			}
+		if dv := defaultSQL(col, d); dv != "" {
+			def += " DEFAULT " + dv
 		}
 		if col.comment != "" {
-			def += fmt.Sprintf(" COMMENT '%s'", col.comment)
+			def += " COMMENT " + quoteLiteral(col.comment, d)
 		}
 		columnDefs = append(columnDefs, def)
 	}
@@ -566,6 +659,10 @@ func (d *MySQLDialect) BuildCreateTable(tb *TableBuilder) string {
 	// Add foreign keys defined using Foreign()
 	for _, fk := range tb.foreignKeys {
 		columnDefs = append(columnDefs, buildFKConstraintFromFK(tb.tableName, fk, d, true))
+	}
+
+	if pk := buildPrimaryKeyConstraint(tb, d); pk != "" {
+		columnDefs = append(columnDefs, pk)
 	}
 
 	// Add composite unique constraints
@@ -602,12 +699,8 @@ func (d *MySQLDialect) BuildModifyTable(tb *TableBuilder) []string {
 		} else if col.isChange {
 			query += " NULL"
 		}
-		if col.defaultValue != nil {
-			if col.dataType == "boolean" || col.dataType == "integer" || col.dataType == "bigint" {
-				query += fmt.Sprintf(" DEFAULT %s", *col.defaultValue)
-			} else {
-				query += fmt.Sprintf(" DEFAULT '%s'", *col.defaultValue)
-			}
+		if dv := defaultSQL(col, d); dv != "" {
+			query += " DEFAULT " + dv
 		}
 		if col.afterColumn != nil {
 			query += fmt.Sprintf(" AFTER %s", escapeColumnName(*col.afterColumn, d))
@@ -616,19 +709,20 @@ func (d *MySQLDialect) BuildModifyTable(tb *TableBuilder) []string {
 			query += " FIRST"
 		}
 		if col.comment != "" {
-			query += fmt.Sprintf(" COMMENT '%s'", col.comment)
+			query += " COMMENT " + quoteLiteral(col.comment, d)
 		}
 		sqls = append(sqls, query)
 
 		// Add foreign key constraint for inline references
 		if col.refTable != "" && col.refColumn != "" {
-			if col.isChange {
-				// Drop existing FK before re-adding
-				sqls = append(sqls, fmt.Sprintf("ALTER TABLE %s DROP FOREIGN KEY IF EXISTS fk_%s_%s",
-					escapedTable, tb.tableName, col.name))
-			}
+			// Any existing FK on a changed column is dropped by Modify before
+			// these statements run (MySQL has no DROP FOREIGN KEY IF EXISTS).
 			sqls = append(sqls, buildAlterAddFK(tb.tableName, col, d))
 		}
+	}
+
+	if tb.primaryKey != nil {
+		sqls = append(sqls, buildAlterAddPrimaryKey(tb, d))
 	}
 
 	// Add foreign keys defined using Foreign()
@@ -669,7 +763,7 @@ func (d *MySQLDialect) indexStatements(tb *TableBuilder) []mysqlIndexStmt {
 		if col.hasIndex {
 			indexName := col.indexName
 			if indexName == "" {
-				indexName = fmt.Sprintf("idx_%s_%s", tb.tableName, col.name)
+				indexName = autoIndexName(tb.tableName, col.name)
 			}
 			sql := fmt.Sprintf("CREATE INDEX %s ON %s (%s)",
 				indexName, escapeTableName(tb.tableName, d), escapeColumnName(col.name, d))
@@ -677,20 +771,15 @@ func (d *MySQLDialect) indexStatements(tb *TableBuilder) []mysqlIndexStmt {
 		}
 	}
 	for _, ci := range tb.compositeIndexes {
-		indexName := ci.name
-		if indexName == "" {
-			indexName = fmt.Sprintf("idx_%s_%s", tb.tableName, strings.Join(ci.columns, "_"))
-		}
-		sql := fmt.Sprintf("CREATE INDEX %s ON %s (%s)",
-			indexName, escapeTableName(tb.tableName, d), buildCompositeIndexColumns(ci, d))
-		stmts = append(stmts, mysqlIndexStmt{name: indexName, sql: sql})
+		name, sql := buildCompositeIndexSQL(tb, ci, d)
+		stmts = append(stmts, mysqlIndexStmt{name: name, sql: sql})
 	}
 	return stmts
 }
 
 // ExecuteIndexStatements creates indexes idempotently on MySQL by checking
 // information_schema.statistics first (MySQL lacks CREATE INDEX IF NOT EXISTS).
-func (d *MySQLDialect) ExecuteIndexStatements(db *sql.DB, tb *TableBuilder) error {
+func (d *MySQLDialect) ExecuteIndexStatements(db execer, tb *TableBuilder) error {
 	for _, stmt := range d.indexStatements(tb) {
 		var exists int
 		err := db.QueryRow(
@@ -725,7 +814,7 @@ func (d *SQLiteDialect) GetDataType(col *Column) string {
 		return "REAL"
 	case "boolean":
 		return "INTEGER"
-	case "timestamp", "date", "time", "year":
+	case "timestamp", "timestamptz", "date", "time", "year":
 		return "TEXT"
 	case "json":
 		return "TEXT"
@@ -761,19 +850,15 @@ func (d *SQLiteDialect) BuildCreateTable(tb *TableBuilder) string {
 		if col.unique && !col.primary {
 			def += " UNIQUE"
 		}
-		if col.defaultValue != nil {
-			if col.dataType == "boolean" || col.dataType == "integer" || col.dataType == "bigint" {
-				def += fmt.Sprintf(" DEFAULT %s", *col.defaultValue)
-			} else {
-				def += fmt.Sprintf(" DEFAULT '%s'", *col.defaultValue)
-			}
+		if dv := defaultSQL(col, d); dv != "" {
+			def += " DEFAULT " + dv
 		}
 
 		// Add CHECK constraint for enum types inline
 		if col.dataType == "enum" && len(col.enumValues) > 0 {
 			var enumVals []string
 			for _, v := range col.enumValues {
-				enumVals = append(enumVals, fmt.Sprintf("'%s'", v))
+				enumVals = append(enumVals, quoteLiteral(v, d))
 			}
 			def += fmt.Sprintf(" CHECK (%s IN (%s))", escapeColumnName(col.name, d), strings.Join(enumVals, ", "))
 		}
@@ -791,6 +876,10 @@ func (d *SQLiteDialect) BuildCreateTable(tb *TableBuilder) string {
 	// Add foreign keys defined using Foreign()
 	for _, fk := range tb.foreignKeys {
 		columnDefs = append(columnDefs, buildFKConstraintFromFK(tb.tableName, fk, d, false))
+	}
+
+	if pk := buildPrimaryKeyConstraint(tb, d); pk != "" {
+		columnDefs = append(columnDefs, pk)
 	}
 
 	// Add composite unique constraints
@@ -826,19 +915,15 @@ func (d *SQLiteDialect) BuildModifyTable(tb *TableBuilder) []string {
 		if !col.nullable {
 			query += " NOT NULL"
 		}
-		if col.defaultValue != nil {
-			if col.dataType == "boolean" || col.dataType == "integer" || col.dataType == "bigint" {
-				query += fmt.Sprintf(" DEFAULT %s", *col.defaultValue)
-			} else {
-				query += fmt.Sprintf(" DEFAULT '%s'", *col.defaultValue)
-			}
+		if dv := defaultSQL(col, d); dv != "" {
+			query += " DEFAULT " + dv
 		}
 
 		// Add CHECK constraint for enum types inline
 		if col.dataType == "enum" && len(col.enumValues) > 0 {
 			var enumVals []string
 			for _, v := range col.enumValues {
-				enumVals = append(enumVals, fmt.Sprintf("'%s'", v))
+				enumVals = append(enumVals, quoteLiteral(v, d))
 			}
 			query += fmt.Sprintf(" CHECK (%s IN (%s))", escapeColumnName(col.name, d), strings.Join(enumVals, ", "))
 		}
@@ -849,6 +934,9 @@ func (d *SQLiteDialect) BuildModifyTable(tb *TableBuilder) []string {
 		if col.refTable != "" && col.refColumn != "" {
 			sqls = append(sqls, fmt.Sprintf("-- WARNING: SQLite does not support adding foreign keys via ALTER TABLE for column '%s'. Foreign key must be defined at table creation.", col.name))
 		}
+	}
+	if tb.primaryKey != nil {
+		sqls = append(sqls, "-- WARNING: SQLite does not support adding a primary key via ALTER TABLE. It must be defined at table creation.")
 	}
 	return sqls
 }
@@ -867,7 +955,7 @@ func (d *SQLiteDialect) BuildIndexStatements(tb *TableBuilder) []string {
 		if col.hasIndex {
 			indexName := col.indexName
 			if indexName == "" {
-				indexName = fmt.Sprintf("idx_%s_%s", tb.tableName, col.name)
+				indexName = autoIndexName(tb.tableName, col.name)
 			}
 			sql := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)",
 				indexName, escapeTableName(tb.tableName, d), escapeColumnName(col.name, d))
@@ -875,12 +963,7 @@ func (d *SQLiteDialect) BuildIndexStatements(tb *TableBuilder) []string {
 		}
 	}
 	for _, ci := range tb.compositeIndexes {
-		indexName := ci.name
-		if indexName == "" {
-			indexName = fmt.Sprintf("idx_%s_%s", tb.tableName, strings.Join(ci.columns, "_"))
-		}
-		sql := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)",
-			indexName, escapeTableName(tb.tableName, d), buildCompositeIndexColumns(ci, d))
+		_, sql := buildCompositeIndexSQL(tb, ci, d)
 		sqls = append(sqls, sql)
 	}
 	return sqls
